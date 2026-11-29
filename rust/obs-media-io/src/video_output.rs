@@ -20,6 +20,7 @@
 //! A null frame pointer to `lock_frame` returns true and writes nothing;
 //! C crashes in `memcpy`.
 
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -38,6 +39,14 @@ const VIDEO_CS_709: i32 = 2;
 const VIDEO_CS_SRGB: i32 = 3;
 const VIDEO_CS_2100_PQ: i32 = 4;
 const VIDEO_CS_2100_HLG: i32 = 5;
+
+thread_local! {
+    /// Scratch reused by `cur_frame` on the video thread. The old code
+    /// allocated a fresh `Vec` (and grew it) once per frame; this keeps the
+    /// capacity across frames and is taken out of the cell around the loop so
+    /// reentrant callbacks never see a borrowed cell.
+    static VISITED: RefCell<Vec<(Arc<()>, usize, usize)>> = const { RefCell::new(Vec::new()) };
+}
 
 /// One frame the callback is allowed to read. The pointers stay valid until
 /// the callback returns: the source buffer lives in the cache, and a convert
@@ -120,7 +129,7 @@ struct Input {
     /// `counter`. 0 when the input has no pending phase.
     start_timestamp: u64,
     scaler: Option<Box<dyn Scaler>>,
-    buffers: Vec<VideoFrame>,
+    buffers: Vec<Box<VideoFrame>>,
     /// C's `cur_frame`, which starts at 0 and is incremented before use, so
     /// the first scaled frame is buffer 1.
     cur: usize,
@@ -339,7 +348,11 @@ impl VideoOutput {
             let format = video_format_from_c(conversion.format).unwrap_or(VideoFormat::None);
             let mut buffers = Vec::with_capacity(MAX_CONVERT_BUFFERS);
             for _ in 0..MAX_CONVERT_BUFFERS {
-                buffers.push(VideoFrame::new(format, conversion.width, conversion.height));
+                buffers.push(Box::new(VideoFrame::new(
+                    format,
+                    conversion.width,
+                    conversion.height,
+                )));
             }
             (Some(scaler), buffers)
         } else {
@@ -513,7 +526,10 @@ fn cur_frame(shared: &Shared, frame_time: u64) -> bool {
         // Visit each registration at most once, and defer a replacement of an
         // already visited callback/param until the next frame. New subscribers
         // with a different callback/param still receive this frame.
-        let mut visited = Vec::new();
+        // Reuse the video thread's scratch buffer: `Vec::new()` here
+        // allocated once per frame.
+        let mut visited = VISITED.with(|slot| std::mem::take(&mut *slot.borrow_mut()));
+        visited.clear();
         loop {
             let prep = guard.with_mut(|inputs| {
                 let input = inputs.iter_mut().find(|input| {
@@ -554,9 +570,12 @@ fn cur_frame(shared: &Shared, frame_time: u64) -> bool {
                             return Scaled::Gone;
                         };
                         input.scaler = Some(scaler);
-                        input.buffers.insert(cur, *buffer);
+                        input.buffers.insert(cur, buffer);
                         if ok {
-                            Scaled::Ready(frame_view(&mut input.buffers[cur], source.timestamp))
+                            Scaled::Ready(frame_view(
+                                input.buffers[cur].as_mut(),
+                                source.timestamp,
+                            ))
                         } else {
                             Scaled::Failed
                         }
@@ -569,6 +588,7 @@ fn cur_frame(shared: &Shared, frame_time: u64) -> bool {
                 }
             }
         }
+        VISITED.with(|slot| *slot.borrow_mut() = visited);
     }
 
     let mut guard = shared.data.lock();
@@ -622,7 +642,7 @@ fn prepare_input(input: &mut Input, timestamp: u64) -> Prep {
         input.cur = 0;
     }
     let cur = input.cur;
-    let buffer = Box::new(input.buffers.remove(cur));
+    let buffer = input.buffers.remove(cur);
     Prep::Scale {
         identity: Arc::clone(&input.identity),
         callback,
